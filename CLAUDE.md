@@ -32,13 +32,18 @@ src/
   card-rules/            pure rules, no I/O
     types.ts             Card (PaymentCard | LoyaltyCard), WalletStore, emptyWallet()
     walletSchema.ts      parseWalletStore(raw) -> { ok, wallet } | { ok:false, reason }
+    cardValidation.ts    CardInput, FIELD_MESSAGES, per-field validateX(), parseExpiry('MM/YY'),
+                         stripForType(), validateCard() -> { ok, card } | { ok:false, errors },
+                         COLOUR_PRESETS / DEFAULT_COLOUR (placeholder keys; UI may rename)
+    duplicates.ts        normaliseIssuer, normaliseLoyaltyNumber, isDuplicateCard, findDuplicate
   card-repository/       the single storage module
     storage.ts           WalletStorage port (read/write never throw), STORAGE_KEY
     localStorageAdapter.ts  ONLY file allowed to touch localStorage (ESLint-enforced)
     memoryStorageAdapter.ts in-memory adapter for tests (can simulate read/write errors)
     loadWallet.ts        one fresh read + parse: ok | blocked (empty wallet) | unreadable
-    results.ts           typed results mirroring HTTP statuses (200/404/409, ...)
-    cardRepository.ts    CardRepository interface + createCardRepository(storage)
+    results.ts           typed results mirroring HTTP statuses (200/201/204/400/404/409/507)
+    cardRepository.ts    CardRepository interface + createCardRepository(storage, { now, randomId, requestPersistence })
+    persistence.ts       requestPersistentStorage(): best-effort navigator.storage.persist()
     index.ts             public exports, createLocalCardRepository(), createInMemoryCardRepository()
   test/fixtures.ts       paymentCard(), loyaltyCard(), walletJson(), uuid(n)
 ```
@@ -56,11 +61,23 @@ src/
 - Read path: an unreadable stored value is reported as 409 and never written
   to. A blocked read (getItem/property throws) returns an empty in-memory
   wallet with `storageAvailable: false`.
-- Writes (createCard, updateCard, deleteCard, findDuplicateCard, resetWallet)
-  are not built yet. They should: call `loadWallet(storage)` for a fresh read,
-  refuse on `unreadable` (409), write the whole document with one
-  `storage.write(JSON.stringify(wallet))`, and map a failed write to 507.
-  Add them to the `CardRepository` interface and to `results.ts`.
+- Writes (createCard, updateCard, deleteCard) do a fresh `loadWallet` read,
+  refuse `unreadable` with 409 and a *blocked* read with 507 (writing an empty
+  stand-in could erase cards we couldn't see), then one
+  `storage.write(JSON.stringify(wallet))`; a failed write is 507
+  `{ error: StorageErrorName }`. resetWallet writes without reading (the only
+  write allowed over unreadable data). findDuplicateCard never writes.
+- createCard validates first (400 `{ errors: FieldErrors }`, keys are
+  `CardField`; expiry month/year share key `expiry`). updateCard order:
+  read -> 404 -> type differs (400 `errors.type = FIELD_MESSAGES.typeLocked`)
+  -> field validation; id, type, createdAt come from the stored card.
+- Repository input is `CardInput` with numeric `expiryMonth`/`expiryYear`; the
+  form converts MM/YY with `parseExpiry`. Empty optional fields are stored as
+  `null`; empty colour becomes `DEFAULT_COLOUR`; unknown colours are kept.
+- Double-save protection is the form's job (in-flight ref guard); the
+  repository creates one card per createCard call.
+- `requestPersistence` runs once per repository after the first successful
+  create/update; `createLocalCardRepository` wires it to navigator.storage.persist.
 - Stored JSON uses camelCase keys (`expiryMonth`, `createdAt`, `loyaltyNumber`, ...);
   the API contract lists the same fields in snake_case. A loyalty card has no
   payment keys at all; payment cards have no `loyaltyNumber`.
